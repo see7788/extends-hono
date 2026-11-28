@@ -4,7 +4,7 @@ import type { ServerType } from "@hono/node-server";
 import { Hono, type Env } from "hono";
 
 export const host = "127.0.0.1"; // AST 替换：Hono 监听主机
-export const port = 3000; // AST 替换：开发使用隐藏 Hono 端口，生产使用公开业务端口
+export const port = 3001; // AST 替换：开发使用隐藏 Hono 端口，生产使用公开业务端口
 export const origin = "http://127.0.0.1:3000"; // AST 替换：公开业务 origin
 const projects = [] as const; // AST 替换：React 项目名称列表
 const distDirectory = "dist"; // AST 替换：静态资源构建输出目录

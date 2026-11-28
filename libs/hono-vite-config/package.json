@@ -4,7 +4,8 @@
   "type": "module",
   "exports": {
     "./README.md": "./README.md",
-    "./plugin": "./plugin.ts"
+    "./plugin": "./plugin.ts",
+    "./plugin2": "./plugin2.ts"
   },
   "dependencies": {
     "eta": "4.6.0",

@@ -34,7 +34,7 @@ type Options = {
   };
 };
 
-export default function honoReact2({
+export default function honoReact({
   hono: {
     external: honoExternal = [],
     path: honoPath,
