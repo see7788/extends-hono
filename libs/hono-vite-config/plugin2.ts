@@ -5,30 +5,29 @@
   readFileSync,
   rmSync,
   statSync,
-  writeFileSync,
+  symlinkSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { createServer } from "node:net";
+import { dirname, join, relative, resolve } from "node:path";
+import { once } from "node:events";
+import { createServer, type AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 import {
   createRunnableDevEnvironment,
-  isRunnableDevEnvironment,
+  type RunnableDevEnvironment,
   normalizePath,
   type Plugin,
-  type UserConfig,
 } from "vite";
 import { Eta } from "eta";
-import { Project, SyntaxKind } from "ts-morph";
-
-export type path_t = `.${string}/index.${"ts" | "tsx"}`;
+import { NewLineKind, Project, SyntaxKind, ts } from "ts-morph";
 
 type Options = {
   hono: {
     external?: readonly string[];
-    path: path_t;
+    path: `.${string}.ts`;
     port: number;
   };
   renderer: {
-    paths: readonly path_t[];
+    paths: readonly `.${string}.tsx`[];
   };
 };
 
@@ -41,15 +40,7 @@ export default function honoReact2({
   renderer: {
     paths: rendererPaths,
   },
-}: Options): Plugin[] {
-  type ReactProject = {
-    entry: string;
-    html: string;
-    name: string;
-    root: string;
-  };
-  type ReactProjectSource = Omit<ReactProject, "html">;
-
+}: Options): Plugin {
   const packageName = (root: string): string => {
     const { name } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
       name?: unknown;
@@ -60,210 +51,82 @@ export default function honoReact2({
     return name;
   };
 
-  if (
-    !honoPath.startsWith(".")
-    || isAbsolute(honoPath)
-    || rendererPaths.some(path => !path.startsWith(".") || isAbsolute(path))
-    || !/\/index\.(?:ts|tsx)$/.test(honoPath)
-    || rendererPaths.some(path => !/\/index\.(?:ts|tsx)$/.test(path))
-  ) {
-    throw new Error(
-      "Hono paths must be relative; renderer paths must be relative index.ts or index.tsx entries",
-    );
-  }
   if (!Number.isInteger(businessPort) || businessPort < 1 || businessPort > 65_535) {
-    throw new Error("hono.port must be a valid external port string");
+    throw new Error("hono.port must be an integer from 1 to 65535");
   }
-  let developmentHonoPortPromise: Promise<number> | undefined;
-  const developmentHonoPortGet = () => developmentHonoPortPromise ??= new Promise<number>((resolvePort, reject) => {
-    const probe = createServer();
-    probe.once("error", reject);
-    probe.listen(0, host, () => {
-      const address = probe.address();
-      if (!address || typeof address === "string") {
-        probe.close();
-        reject(new Error("failed to allocate an internal Hono port"));
-        return;
-      }
-      probe.close(error => error ? reject(error) : resolvePort(address.port));
-    });
-  });
-
   const cwd = process.cwd();
-  const host = "127.0.0.1";
   const hono = resolve(cwd, honoPath);
-  if (!existsSync(hono) || !statSync(hono).isFile()) {
-    throw new Error(`Hono entry not found: ${hono}`);
-  }
-
-  const projectSources: ReactProjectSource[] = rendererPaths.map(path => {
+  const projects = rendererPaths.map(path => {
     const entry = resolve(cwd, path);
-    if (!existsSync(entry) || !statSync(entry).isFile()) {
-      throw new Error(`React entry not found: ${entry}`);
-    }
-    const root = dirname(entry);
-    const index = join(root, "index.html");
-    if (existsSync(index)) throw new Error(`React project must not provide index.html: ${index}`);
-    const name = packageName(root);
-    return {
-      entry,
-      name,
-      root,
-    };
+    const directory = dirname(entry);
+    const root = [directory, dirname(directory), dirname(dirname(directory))]
+      .find(path => existsSync(join(path, "package.json")));
+    if (!root) throw new Error(`package.json not found above React entry: ${entry}`);
+    return { entry, name: packageName(root), root };
   });
-  if (new Set(projectSources.map(({ name }) => name)).size !== projectSources.length) {
+  const names = projects.map(project => project.name);
+  if (new Set(names).size !== names.length) {
     throw new Error("React package names must be unique");
   }
 
-  let projects: ReactProject[] = [];
-  const projectsPrepare = (temporaryRoot: string) => {
-    rmSync(temporaryRoot, { recursive: true, force: true });
-    projects = projectSources.map(project => ({
-      ...project,
-      html: join(temporaryRoot, project.name, "index.html"),
-    }));
-    const publicRoot = join(temporaryRoot, "public");
+  const preparePublic = (development: boolean) => {
+    const publicRoot = resolve(
+      cwd, "node_modules/.vite/hono-vite-config", development ? "development" : "production", "public",
+    );
+    rmSync(publicRoot, { recursive: true, force: true });
     let hasPublic = false;
     for (const project of projects) {
-      mkdirSync(dirname(project.html), { recursive: true });
       const source = join(project.root, "public");
       if (!existsSync(source) || !statSync(source).isDirectory()) continue;
-      cpSync(source, join(publicRoot, project.name), { recursive: true });
+      const target = join(publicRoot, project.name);
+      if (development) {
+        mkdirSync(publicRoot, { recursive: true });
+        symlinkSync(source, target, "junction");
+      } else {
+        cpSync(source, target, { recursive: true });
+      }
       hasPublic = true;
     }
-    return { hasPublic, publicRoot };
+    return hasPublic ? publicRoot : undefined;
   };
 
-  const origin = `http://${host}:${String(businessPort)}`;
-  const projectNames = projectSources.map(({ name }) => JSON.stringify(name)).join(", ");
-  const distDirectory = "dist";
-  const declareDirectory = join(dirname(hono), "declare");
-  const runtimePath = join(declareDirectory, "hono.ts");
-  const htmlTemplate = readFileSync(new URL("./index.html", import.meta.url), "utf8")
-    .replace(/^\uFEFF/, "");
+  const template = new Project({
+    skipFileDependencyResolution: true,
+    manipulationSettings: { newLineKind: NewLineKind.CarriageReturnLineFeed },
+  }).addSourceFileAtPath(fileURLToPath(new URL("./hono.ts", import.meta.url)));
+  const host = template.getVariableDeclarationOrThrow("host")
+    .getInitializerIfKindOrThrow(SyntaxKind.StringLiteral).getLiteralValue();
+  let port = businessPort;
+  const runtimePath = join(dirname(hono), "declare", "hono.ts");
+  const htmlTemplate = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   const eta = new Eta();
+  const pages = new Map<string, string>();
   const honoEntry = normalizePath(hono);
-  const runtimeEntry = "virtual:honoreact2:ssr-runtime";
-  const runtimeModule = "\0honoreact2:ssr-runtime";
-  const runtimeTemplatePatch = (template: string): string => template
-    .replace(
-      "const honoServer = <E extends Env>(hono: Hono<E>): ServerType => {",
-      "const honoRuntimeKey = Symbol.for(\"extends-mcp.hono-runtime\");\nconst honoRuntimeHost = process as typeof process & { [honoRuntimeKey]?: { server: ServerType; fetch: (request: Request) => Promise<Response> } };\n\nconst honoServer = <E extends Env>(hono: Hono<E>): ServerType => {",
-    )
-    .replace(
-      "  return serve({\n    fetch: runtimeFetch,\n    hostname: host,\n    port,\n  });\n};",
-      "  const current = honoRuntimeHost[honoRuntimeKey];\n  if (current) {\n    current.fetch = runtimeFetch;\n    return current.server;\n  }\n  const runtime = { server: undefined as unknown as ServerType, fetch: runtimeFetch };\n  runtime.server = serve({ fetch: request => runtime.fetch(request), hostname: host, port });\n  honoRuntimeHost[honoRuntimeKey] = runtime;\n  return runtime.server;\n};",
-    );
-  const runtimeSource = `
-import projectServer from ${JSON.stringify(honoEntry)};
-
-const serverRead = (server) => {
-  if (
-    !server
-    || typeof server.close !== "function"
-    || typeof server.closeAllConnections !== "function"
-    || typeof server.listening !== "boolean"
-  ) {
-    throw new Error("The Hono project entry must default export the Node Server");
-  }
-  return server;
-};
-
-const server = serverRead(projectServer);
-if (import.meta.hot) {
-  import.meta.hot.accept(${JSON.stringify(honoEntry)}, module => {
-    // A failed transform is already reported by Vite and supplies no module.
-    // Keep the last valid application serving instead of turning a source
-    // error into a Node process failure.
-    if (!module) return;
-    let nextServer;
-    try {
-      nextServer = serverRead(module.default);
-    } catch (error) {
-      console.error(error);
-      return;
-    }
-    if (nextServer !== server) {
-      console.error(new Error(
-        "honoServer must preserve the Node Server during a hot update",
-      ));
-    }
-  });
-}
-
-export default server;
-`;
-
-  const plugin: Plugin = {
+  return {
     name: "honoreact2",
     enforce: "pre",
-    async config(_config, { command }) {
-      const developmentHonoPort = await developmentHonoPortGet();
-      const developmentHonoOrigin = `http://${host}:${String(developmentHonoPort)}`;
+    async config(config, { command }) {
       const development = command === "serve";
-      const runtimeTemplate = runtimeTemplatePatch(readFileSync(
-        new URL("./hono.ts", import.meta.url),
-        "utf8",
-      ).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"));
-      const runtimeProject = new Project({
-        skipFileDependencyResolution: true,
-        useInMemoryFileSystem: true,
-      });
-      const runtimeFile = runtimeProject.createSourceFile("hono.ts", runtimeTemplate);
-      runtimeFile.getVariableDeclarationOrThrow("host").setInitializer(JSON.stringify(host));
-      runtimeFile.getVariableDeclarationOrThrow("port").setInitializer(
-        String(development ? developmentHonoPort : businessPort),
-      );
-      runtimeFile.getVariableDeclarationOrThrow("origin").setInitializer(JSON.stringify(origin));
-      runtimeFile.getVariableDeclarationOrThrow("projects").setInitializer(
-        `[${projectNames}] as const`,
-      );
-      runtimeFile.getVariableDeclarationOrThrow("distDirectory").setInitializer(
-        JSON.stringify(distDirectory),
-      );
-      runtimeFile.getTypeAliasOrThrow("ProjectName").setType(
-        projectSources.map(({ name }) => JSON.stringify(name)).join(" | ") || "never",
-      );
-      const generatedRuntimeSource = runtimeFile.getFullText().replace(/(?:\r?\n)+$/, "");
-      mkdirSync(declareDirectory, { recursive: true });
-      writeFileSync(
-        runtimePath,
-        `\uFEFF${generatedRuntimeSource.replace(/\r?\n/g, "\r\n")}\r\n`,
-        "utf8",
-      );
-      const temporaryRoot = resolve(
-        cwd,
-        "node_modules",
-        ".vite",
-        "hono-vite-config",
-        development ? "development" : "production",
-      );
-      const { hasPublic, publicRoot } = projectsPrepare(temporaryRoot);
-      for (const project of projects) {
-        writeFileSync(
-          project.html,
-          eta.renderString(htmlTemplate, {
-            title: project.name,
-            entry: (() => {
-              const relativeEntry = normalizePath(relative(dirname(resolve(project.html)), resolve(project.entry)));
-              return development
-                ? `/@fs/${normalizePath(resolve(project.entry))}`
-                : relativeEntry.startsWith(".") ? relativeEntry : `./${relativeEntry}`;
-            })(),
-            projects: projectSources.map(({ name }) => name),
-          }),
-          "utf8",
-        );
+      if (development) {
+        const probe = createServer().listen(0, host);
+        await once(probe, "listening");
+        port = (probe.address() as AddressInfo).port;
+        await new Promise<void>(resolve => probe.close(() => resolve()));
       }
-      const common: UserConfig = {
-        base: "/",
-        publicDir: hasPublic ? publicRoot : false,
-        root: temporaryRoot,
-      };
+      const publicDir = preparePublic(development);
+      // HTML 入口只存在于内存中，Vite 按它相对项目根目录的路径输出页面。
+      const input = Object.fromEntries(projects.map(({ name, entry }) => {
+        const id = normalizePath(resolve(config.root ?? cwd, name, "index.html"));
+        const src = development
+          ? `/@fs/${normalizePath(entry)}`
+          : `./${normalizePath(relative(dirname(id), entry))}`;
+        pages.set(id, eta.renderString(htmlTemplate, { title: name, entry: src, projects: names }));
+        return [name, id];
+      }));
       if (development) {
         return {
-          ...common,
-          appType: "custom",
+          publicDir,
+          appType: "mpa",
           environments: {
             client: { consumer: "client" },
             ssr: {
@@ -285,8 +148,13 @@ export default server;
             port: businessPort,
             proxy: {
               "^/(?!\\?|@|node_modules/|__vite_ping|__open-in-editor)": {
-                target: developmentHonoOrigin,
+                target: `http://${host}:${port}`,
                 ws: true,
+                // React 项目下的页面和资源由 Vite 处理，升级请求仍走 Hono。
+                bypass(request, response) {
+                  if (!response || (request.method !== "GET" && request.method !== "HEAD")) return;
+                  if (names.includes(request.url!.split(/[/?]/, 2)[1])) return request.url;
+                },
               },
             },
             strictPort: true,
@@ -294,8 +162,9 @@ export default server;
         };
       }
 
+      const serverName = packageName(cwd);
       return {
-        ...common,
+        publicDir,
         builder: {
           async buildApp(builder) {
             if (projects.length > 0) await builder.build(builder.environments.client);
@@ -307,11 +176,7 @@ export default server;
             client: {
               consumer: "client",
               build: {
-                emptyOutDir: true,
-                outDir: resolve(cwd, distDirectory),
-                rollupOptions: {
-                  input: Object.fromEntries(projects.map(({ html, name }) => [name, html])),
-                },
+                rollupOptions: { input },
               },
             },
           }),
@@ -322,11 +187,15 @@ export default server;
               noExternal: ["hono-vite-config"],
             },
             build: {
-              emptyOutDir: true,
-              outDir: resolve(cwd, distDirectory, packageName(cwd)),
+              // 两次构建共用 Vite 输出目录，第二次保留已生成的 React 文件。
+              ...(projects.length ? { emptyOutDir: false, copyPublicDir: false } : {}),
               rollupOptions: {
                 input: honoEntry,
-                output: { entryFileNames: "index.js", format: "es" },
+                output: {
+                  entryFileNames: `${serverName}/index.js`,
+                  chunkFileNames: `${serverName}/[name]-[hash].js`,
+                  format: "es",
+                },
               },
               target: "node20",
             },
@@ -334,75 +203,84 @@ export default server;
         },
       };
     },
-    resolveId(id) {
-      if (id === runtimeEntry) return runtimeModule;
+    resolveId: {
+      filter: { id: /\/index\.html$/ },
+      handler(id) {
+        if (pages.has(id)) return id;
+      },
     },
-    load(id) {
-      if (id === runtimeModule) return runtimeSource;
+    load: {
+      filter: { id: /\/index\.html$/ },
+      handler(id) {
+        return pages.get(id);
+      },
+    },
+    configResolved({ command, root, environments }) {
+      const runtime = template.copy(runtimePath, { overwrite: true });
+      runtime.getVariableDeclarationOrThrow("businessPort")
+        .getInitializerIfKindOrThrow(SyntaxKind.NumericLiteral).setLiteralValue(businessPort);
+      if (names.length) {
+        runtime.getTypeAliasOrThrow("ProjectName").getTypeNodeOrThrow().transform(() =>
+          ts.factory.createUnionTypeNode(names.map(name =>
+            ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(name))
+          ))
+        );
+      }
+
+      const environment = runtime.getModuleOrThrow(command === "serve" ? "Development" : "Production");
+      runtime.getVariableDeclarationOrThrow("environment").getInitializerOrThrow()
+        .transform(() => environment.getNameNode().compilerNode);
+      if (command === "serve") {
+        environment.getVariableDeclarationOrThrow("port")
+          .getInitializerIfKindOrThrow(SyntaxKind.NumericLiteral).setLiteralValue(port);
+      } else {
+        const output = resolve(root, (names.length ? environments.client : environments.ssr).build.outDir);
+        environment.getVariableDeclarationOrThrow("distDirectory")
+          .getInitializerIfKindOrThrow(SyntaxKind.StringLiteral)
+          .setLiteralValue(normalizePath(relative(cwd, output)));
+        environment.getVariableDeclarationOrThrow("projects")
+          .getInitializerIfKindOrThrow(SyntaxKind.ArrayLiteralExpression)
+          .addElements(names.map(name => writer => writer.quote(name)));
+      }
+      runtime.saveSync();
     },
     hotUpdate(options) {
       if (this.environment.name !== "ssr" || options.modules.length === 0) return;
       const honoModule = this.environment.moduleGraph.getModuleById(honoEntry);
       if (!honoModule) return;
-      // Partial invalidation can replay side-effect registrations against a stale generation.
-      // Rebuild the SSR graph while the runtime accept boundary preserves the Node listener.
+      // 从 SSR 入口重新执行路由注册，监听器由模板中的 hot.data 保留。
       this.environment.moduleGraph.invalidateAll();
       return [honoModule];
     },
     async configureServer(server) {
-      server.middlewares.use(async (request, response, next) => {
-        try {
-          if (request.method !== "GET" || !request.url) return next();
-          const url = new URL(request.url, origin);
-          const project = projects.find(({ name }) => (
-            url.pathname === `/${name}` || url.pathname.startsWith(`/${name}/`)
-          ));
-          if (!project) return next();
-          if (url.pathname === `/${project.name}`) {
-            response.statusCode = 307;
-            response.setHeader("Location", `/${project.name}/${url.search}`);
-            response.end();
+      const environment = server.environments.ssr as RunnableDevEnvironment;
+      const { default: projectServer } = await environment.runner.import<{
+        default: import("@hono/node-server").ServerType;
+      }>(honoEntry);
+      server.httpServer?.once("close", () => projectServer.close());
+
+      // Vite 查完静态文件后，前端路由回退到所属项目的入口。
+      return () => {
+        server.middlewares.use(async (request, response, next) => {
+          const url = new URL(request.url!, `http://${host}:${businessPort}`);
+          const name = url.pathname.split("/")[1];
+          if (!names.includes(name)) return next();
+          if (url.pathname === `/${name}`) {
+            response.writeHead(307, { Location: `/${name}/${url.search}` }).end();
             return;
           }
-          if (!request.headers.accept?.includes("text/html")) return next();
-          const html = await server.transformIndexHtml(
-            url.pathname,
-            readFileSync(project.html, "utf8"),
-          );
-          response.statusCode = 200;
-          response.setHeader("Content-Type", "text/html; charset=utf-8");
-          response.end(html);
-        } catch (error) {
-          next(error);
-        }
-      });
-      const environment = server.environments.ssr;
-      if (!isRunnableDevEnvironment(environment)) {
-        throw new Error("honoreact2 requires a runnable Vite SSR environment");
-      }
-      type ProjectServer = {
-        close(callback?: (error?: Error) => void): void;
-        closeAllConnections(): void;
-        listening: boolean;
+          const path = `/${name}/index.html`;
+          if (url.pathname !== path && url.pathname !== `/${name}/` && !request.headers.accept?.includes("text/html")) return next();
+          const page = pages.get(normalizePath(join(server.config.root, name, "index.html")))!;
+          try {
+            const html = await server.transformIndexHtml(path, page, request.originalUrl);
+            response.setHeader("Content-Type", "text/html; charset=utf-8");
+            response.end(html);
+          } catch (error) {
+            next(error);
+          }
+        });
       };
-      const serverRead = (loaded: Record<string, unknown>): ProjectServer => {
-        const projectServer = loaded.default as Partial<ProjectServer> | undefined;
-        if (
-          !projectServer
-          || typeof projectServer.close !== "function"
-          || typeof projectServer.closeAllConnections !== "function"
-          || typeof projectServer.listening !== "boolean"
-        ) {
-          throw new Error("The Hono project entry must default export the Node Server");
-        }
-        return projectServer as ProjectServer;
-      };
-      const projectServer = serverRead(
-        await environment.runner.import<Record<string, unknown>>(runtimeEntry),
-      );
-      server.httpServer?.once("close", () => projectServer.close());
     },
   };
-
-  return [plugin];
 }

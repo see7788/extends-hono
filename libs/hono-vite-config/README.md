@@ -8,8 +8,8 @@
 
 ```text
 hono-vite-config/
-├─ plugin.ts   # Vite 配置消费；创建开发服务和全部构建目标
-├─ hono.ts     # 开发与生产共用的 TypeScript 模板
+├─ plugin2.ts  # 创建开发服务和构建目标
+└─ hono.ts     # 开发与生产共用的 TypeScript 模板
 ```
 
 具体项目的运行时产物由插件统一生成到：
@@ -18,9 +18,13 @@ hono-vite-config/
 declare/hono.ts
 ```
 
-插件用 TypeScript AST 把当前项目的具体端口、页面项目列表和 `dist` 目录写入该文件。业务入口直接导入它，不再依赖全局对象。
+模板保留 `Development` 和 `Production` 两个命名空间，各自定义 `port` 和 `honoServer`。Vite 解析配置后，插件通过 AST 将 `environment` 绑定到对应的命名空间，默认导出只包含选中的实现和公共成员。
 
-模板导出 `honoServer`、`honoUrl`、`ProjectName`、`host`、`origin` 和 `port`；其中开发环境的 `port` 是隐藏 Hono 端口，`origin` 始终是公开业务 origin。默认导出保留运行时成员，类型 `ProjectName` 通过具名导出使用。
+项目通过 Vite 配置决定 `root` 和 `build.outDir`。插件在内存中生成各页面的 HTML 入口，构建后页面和服务端入口分别位于输出目录的 `<React 包名>/index.html` 和 `<Hono 包名>/index.js`。
+
+开发时由 Vite 提供 HTML、静态资源和热更新。每个 React 项目的 `public` 目录挂载在 `/<包名>/` 下。Vite 先查找静态文件，再将页面请求回退到该项目的入口。Hono 复用内部监听器处理业务请求。生产时 Hono 从 Vite 最终的 `build.outDir` 提供静态资源，默认目录为 `dist`。
+
+默认导出包含 `honoServer`、`honoUrl`、`host`、`origin` 和 `port`。开发环境的 `port` 是插件自动分配的内部 Hono 端口，`origin` 始终由主机和业务端口组合。插件将 React 包名生成为显式联合类型 `ProjectName`，纯 Hono 项目使用 `never`。
 
 HTML 模板由 Eta 渲染，当前可消费 `it.title`、`it.entry` 和 `it.projects`；`it.projects` 只包含经过校验的 React 项目 URL 名称，不包含本地文件路径。`it.entry` 可以指向 `.ts` 或 `.tsx`，由 Vite 在开发和构建阶段转换，浏览器本身不会直接执行 TypeScript。
 
@@ -29,7 +33,7 @@ HTML 模板由 Eta 渲染，当前可消费 `it.title`、`it.entry` 和 `it.proj
 ```ts
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
-import honoReact2 from "hono-vite-config/plugin";
+import honoReact2 from "hono-vite-config/plugin2";
 
 export default defineConfig({
   plugins: [
@@ -38,7 +42,7 @@ export default defineConfig({
       hono: {
         external: [],
         path: "./src/index.ts",
-        port: [3000, 3001],
+        port: 3000,
       },
       renderer: {
         paths: [
@@ -53,13 +57,13 @@ export default defineConfig({
 
 配置契约：
 
-- `hono.path` 与 `renderer.paths` 使用同一个 `path_t`：必须以 `.` 开始，并命名为 `index.ts` 或 `index.tsx`。
-- `hono.port[0]` 是开发与生产始终使用的公开业务端口；`hono.port[1]` 是仅在开发期使用的隐藏 Hono 端口。两个端口必须不同，且都是 `1..65535` 的整数。
+- `hono.path` 和 `renderer.paths` 使用以 `.` 开始的相对路径，分别指向 `.ts` 和 `.tsx` 入口。
+- `hono.port` 是开发与生产共用的业务端口，取值为 1 到 65535 的整数。插件在开发时自动分配内部端口，构建后由 Hono 直接监听业务端口。
 - `hono.external` 只放必须由 Node 在运行时加载的原生或 CommonJS 依赖；运行应用必须直接声明这些依赖。
-- `renderer.paths` 是非空入口数组。
-- 每个 React 入口所在目录必须具有唯一的 `package.json#name`；该名称同时作为 URL 路径和 `dist` 子目录。
-- 插件返回 Vite 可直接接收的插件组，不需要调用方展开。
-- React 转换仍由目标项目的 `@vitejs/plugin-react` 提供，并与展开后的插件一起放入 `plugins`。
+- 纯 Hono 项目使用 `renderer.paths: []`。
+- 插件从 React 入口所在目录向上查找最多三级，取最近的 `package.json#name` 作为 URL 路径和输出子目录。各项目名称必须唯一。
+- `honoReact2()` 返回单个 Vite 插件，直接放入 `plugins`。
+- React 转换由目标项目的 `@vitejs/plugin-react` 提供。
 - React 项目不得提供 `index.html`；插件在开发和构建期间生成最小 HTML。
 - 不在项目中手工拼接开发端口、生产端口、页面路径或构建输出路径。
 
