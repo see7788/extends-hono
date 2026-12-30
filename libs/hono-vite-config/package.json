@@ -3,7 +3,6 @@
   "version": "0.1.1",
   "type": "module",
   "exports": {
-    "./README.md": "./README.md",
     "./plugin2": "./plugin2.ts"
   },
   "dependencies": {

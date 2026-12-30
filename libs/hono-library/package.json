@@ -1,0 +1,22 @@
+{
+  "name": "__PACKAGE_NAME__",
+  "version": "0.1.0",
+  "private": true,
+  "tpltype": "hono-library",
+  "type": "module",
+  "exports": { "./*": "./*.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "peerDependencies": {
+    "@hono/zod-validator": "0.9.1",
+    "hono": "4.12.30",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@hono/zod-validator": "0.9.1",
+    "hono": "4.12.30",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
+  }
+}

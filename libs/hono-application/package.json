@@ -4,6 +4,7 @@
     "private": true,
     "tpltype": "hono-application",
     "type": "module",
+    "exports": { "./*": "./src/*.ts" },
     "scripts": {
         "build": "vite build",
         "dev": "vite",
@@ -11,6 +12,7 @@
     },
     "dependencies": {
         "@hono/node-server": "^1.19.11",
+        "@hono/zod-validator": "0.9.1",
         "hono": "4.12.30",
         "hono-vite-config": "workspace:*",
         "immer": "10.2.0",
